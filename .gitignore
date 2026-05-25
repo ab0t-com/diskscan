@@ -1,0 +1,23 @@
+# Compiled binary
+/diskscan
+
+# Scan output reports (often large, often contain paths from the host)
+/report*.json
+/report-*.json
+
+# Working artifacts the agent workflow produces
+/ACTION_PLAN.md
+/ACTION_LOG.md
+/RESULT.md
+/GAP_REPORT.md
+/FAILED_IMPROVEMENTS.md
+/report-after.json
+/report-regression.json
+
+# Editor / OS noise
+*.swp
+*.swo
+.DS_Store
+
+# Local Claude Code state if this dir is opened as a project
+/.claude/

@@ -8,10 +8,42 @@ red flags, and rolls up usage by owner, extension, and waste category.
 The disk is leaking? Run this, hand the JSON to an agent, ask "what can I
 delete." That's the loop.
 
-## Build
+## Install
+
+One-liner, verified against `CHECKSUMS.txt` committed in the repo:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ab0t-com/diskscan/main/install.sh | bash
+```
+
+Recommended for compliance / audit contexts — download, review, then run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ab0t-com/diskscan/main/install.sh -o install.sh
+less install.sh
+bash install.sh
+```
+
+What it does:
+
+- Fetches `diskscan` and `CHECKSUMS.txt` from raw.githubusercontent.com over HTTPS only (`--proto =https --tlsv1.2`).
+- Verifies SHA-256. Aborts on mismatch.
+- Installs to `~/.local/bin/diskscan` (per-user, no sudo).
+- Idempotent — re-running with the same hash exits success without overwriting.
+- Refuses to run as root unless `--allow-root` is passed.
+- Cleans up its temp dir on every exit path.
+
+Flags: `--ref TAG`, `--prefix DIR`, `--dry-run`, `--uninstall`,
+`--no-verify`, `--force`, `--allow-root`. See `./install.sh --help`.
+
+The binary in the repo is **linux/amd64**. For other platforms, build from
+source (next section).
+
+## Build from source
 
 ```sh
 ./rebuild.sh        # equivalent to `go build -o diskscan diskscan.go`
+./regen-checksums.sh  # maintainer-only: refresh CHECKSUMS.txt before pushing
 ```
 
 Or directly: `go build -o diskscan diskscan.go`.

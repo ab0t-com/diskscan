@@ -1,5 +1,7 @@
-# Compiled binary
-/diskscan
+# NOTE: the compiled `diskscan` binary IS committed to the repo so that
+# install.sh can fetch it via raw.githubusercontent.com. Do NOT ignore it.
+# When you rebuild, also run `./regen-checksums.sh` and commit both files
+# together. Stale CHECKSUMS.txt causes install.sh to refuse the install.
 
 # Scan output reports (often large, often contain paths from the host)
 /report*.json

@@ -1,4 +1,12 @@
-# diskscan
+<p align="center">
+  <img src="assets/hero.jpeg" alt="diskscan — a hand placing a survey-orange flag on a topographic map marked vol-0467…, with the diskscan wordmark at lower right" width="880">
+</p>
+
+<h1 align="center">diskscan</h1>
+
+<p align="center"><em>a field survey for your disk</em></p>
+
+---
 
 Single-binary Go scanner that walks one or more filesystem roots and emits a
 structured JSON report. The report is designed to be **consumed by an agent**:
@@ -149,6 +157,385 @@ Top-level fields the agent should care about, in rough order of usefulness for
 | `hardlink_savings_bytes` | Bytes the scanner would have double-counted if each hardlinked path were tallied. Tells the agent "deleting one of N hardlinks won't reclaim its size until the last link is removed." |
 | `system` | Non-walk system signals: kernel release, swap files, installed kernels in `/boot`, kernel modules size, systemd journal disk usage, APT cache/lists size, snap package list + snap mount bytes, unscanned mounts (mountpoints we skipped), block devices from `/proc/partitions`, coredump/crash report sizes. |
 | `docker` | Output of `docker system df` parsed into structured form (images / containers / volumes / build cache, with total + reclaimable bytes). Absent if `docker` is not in PATH or the daemon is unreachable. Suppress with `-no-external`. |
+
+### Typed schema
+
+Compact TypeScript-style declaration of the full report shape. Every field
+emitted by `diskscan` is listed; nothing is omitted from the wire format
+unless tagged `?` here.
+
+```typescript
+type Report = {
+  schema_version: "1.0"
+  generated_at:   string        // ISO-8601 UTC
+  duration_ms:    number
+  host:           string
+  roots:          string[]
+  flags:          Record<string, unknown>   // the CLI flags used for this run
+
+  // What was and wasn't scanned. READ THIS FIRST.
+  coverage: {
+    walked_bytes:            number
+    permission_denied_dirs:  string[]
+    permission_denied_count: number
+    unscanned_mount_bytes:   number
+    unscanned_mount_count:   number
+    skipped_pseudo_fs_count: number
+    ran_as_uid:              number
+    ran_as_root:             boolean
+    is_likely_incomplete:    boolean
+    recommendation?:         string
+  }
+
+  // Per-filesystem total/used/free.
+  volumes: Volume[]
+
+  // Sum of file sizes (logical) and 512*blocks (allocated) across the walk.
+  totals: {
+    logical_bytes:   number
+    allocated_bytes: number
+    file_count:      number
+    dir_count:       number
+    symlink_count:   number
+    other_count:     number
+  }
+
+  counters: {
+    walked_dirs:       number
+    skipped_dirs:      number
+    permission_errors: number
+    other_errors:      number
+  }
+
+  hardlink_savings_bytes: number   // bytes saved by counting each inode once
+
+  // Ranked dir lists. top_directories includes nested parents;
+  // leaf_directories filters out "passthrough" parents whose size is
+  // >=90% explained by a single child.
+  top_directories:  DirEntry[]
+  leaf_directories: DirEntry[]
+
+  // Ranked file lists.
+  top_files:          FileEntry[]
+  stale_files:        FileEntry[]   // big files with atime older than -stale-days
+  oldest_files:       FileEntry[]   // smallest mtime first
+  recently_modified:  FileEntry[]   // big files modified within -recent-days
+
+  // Security surfaces (skip during cleanup tasks unless asked).
+  world_writable:     FileEntry[]
+  setuid_setgid:      FileEntry[]
+  broken_symlinks:    string[]
+  large_sparse_files: FileEntry[]   // logical >= 4x allocated AND >= 16 MB
+
+  // Waste category -> ranked dir list.
+  // Known keys: backups, cache_generic, cache_npm, cache_pip,
+  // cache_go_build, cache_go_mod, cache_yarn, cache_system,
+  // build_artifact_node, build_artifact_python, build_artifact_generic,
+  // build_artifact_rust_or_java, build_artifact_next, build_artifact_nuxt,
+  // build_cache_gradle, build_cache_maven, build_cache_cargo,
+  // vendored_deps, logs, tmp_dir, trash, vcs_git, vcs_hg, vcs_svn,
+  // docker_state, container_state, crash_reports.
+  categories: Record<string, DirEntry[]>
+
+  owners:     { uid: number; name: string; logical_bytes: number; file_count: number }[]
+  extensions: { ext: string; logical_bytes: number; file_count: number }[]
+
+  errors: { path: string; err: string; kind: "permission" | "stat" | "readdir" | "other" }[]
+
+  system: {
+    kernel_release?:          string
+    kernel_modules_bytes:     number
+    journal_disk_usage_bytes: number
+    apt_archives_bytes:       number
+    apt_lists_bytes:          number
+    snap_mounts_bytes:        number
+    coredumps_bytes:          number
+    crash_reports_bytes:      number
+    swap_files?:        { path: string; type: string; size_kb: number; used_kb: number; priority: number }[]
+    boot_kernels?:      { path: string; version: string; size_bytes: number; mtime: string; in_use: boolean }[]
+    snap_packages?:     { name: string; version: string; revision: string; tracking?: string; publisher?: string }[]
+    unscanned_mounts?:  Volume[]
+    block_devices?:     { major: number; minor: number; name: string; size_kb: number }[]
+    probe_errors?:      { path: string; err: string; kind: string }[]
+  }
+
+  docker?: {
+    available:               boolean
+    error?:                  string
+    images:                  DockerDF
+    containers:              DockerDF
+    local_volumes:           DockerDF
+    build_cache:             DockerDF
+    total_size_bytes:        number
+    total_reclaimable_bytes: number
+  }
+}
+
+type Volume = {
+  mountpoint:   string
+  device:       string
+  fstype:       string
+  total_bytes:  number
+  free_bytes:   number
+  used_bytes:   number
+  used_pct:     number
+  inodes_total: number
+  inodes_free:  number
+  read_only:    boolean
+}
+
+type DirEntry = {
+  path:            string
+  // Subtree totals (this dir + all descendants).
+  logical_bytes:   number
+  allocated_bytes: number
+  file_count:      number
+  dir_count:       number
+  // Direct contents only (no descendants). Compare with subtree to tell
+  // "this dir has 5 GB but only because of one subfolder" vs "this dir
+  // itself holds 5 GB of loose files".
+  own_logical_bytes:   number
+  own_allocated_bytes: number
+  own_file_count:      number
+  // Immediate child that contributes most. Lets an agent navigate down a
+  // heavy branch in one hop.
+  largest_child_path?:  string
+  largest_child_bytes?: number
+  depth:        number
+  owner_uid:    number
+  owner_name:   string
+  group_gid:    number
+  group_name:   string
+  mode:         string         // e.g. "drwxr-xr-x"
+  mtime:        string         // ISO-8601
+  newest_mtime?: string
+  oldest_mtime?: string
+  newest_atime?: string
+  categories?:   string[]
+}
+
+type FileEntry = {
+  path:            string
+  logical_bytes:   number
+  allocated_bytes: number
+  owner_uid:       number
+  owner_name:      string
+  group_gid:       number
+  group_name:      string
+  mode:            string
+  mtime:           string
+  atime:           string
+  ctime:           string
+  age_days:        number      // now - mtime
+  unused_days:     number      // now - atime
+  ext?:            string
+  category?:       string
+  hardlink_count?: number      // st.Nlink; >1 means file shares blocks
+  hardlink_dedup?: boolean     // true on every occurrence except the first
+}
+
+type DockerDF = {
+  total:             number
+  active:            number
+  size_bytes:        number
+  reclaimable_bytes: number
+}
+```
+
+### Sample output (abridged)
+
+A real report condensed to one entry per ranked list. Paths sanitised;
+values otherwise verbatim from a typical Linux/EC2 host.
+
+```json
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-05-25T04:38:00Z",
+  "duration_ms": 25340,
+  "host": "example-host",
+  "roots": ["/"],
+  "flags": {
+    "top_n": 50, "stale_days": 180, "recent_days": 7,
+    "workers": 16, "cross_device": false, "include_pseudo": false,
+    "redact_home": false, "min_report_size": 10485760
+  },
+  "coverage": {
+    "walked_bytes": 15899627520,
+    "permission_denied_dirs": [],
+    "permission_denied_count": 0,
+    "unscanned_mount_bytes": 240821760,
+    "unscanned_mount_count": 6,
+    "skipped_pseudo_fs_count": 11,
+    "ran_as_uid": 0,
+    "ran_as_root": true,
+    "is_likely_incomplete": false
+  },
+  "volumes": [
+    {
+      "mountpoint": "/", "device": "/dev/root", "fstype": "ext4",
+      "total_bytes": 19682557952, "free_bytes": 3617333248,
+      "used_bytes": 16065224704, "used_pct": 81.6,
+      "inodes_total": 2490368, "inodes_free": 2234932,
+      "read_only": false
+    }
+  ],
+  "totals": {
+    "logical_bytes": 14620000000, "allocated_bytes": 14808000000,
+    "file_count": 215215, "dir_count": 33537,
+    "symlink_count": 51, "other_count": 0
+  },
+  "counters": {
+    "walked_dirs": 33538, "skipped_dirs": 11,
+    "permission_errors": 0, "other_errors": 0
+  },
+  "hardlink_savings_bytes": 434110464,
+  "top_directories": [
+    {
+      "path": "/home/alice",
+      "logical_bytes": 7562000000, "allocated_bytes": 7561000000,
+      "file_count": 76000, "dir_count": 13035,
+      "own_logical_bytes": 376832, "own_allocated_bytes": 376832, "own_file_count": 14,
+      "largest_child_path": "/home/alice/projects/api",
+      "largest_child_bytes": 2054111232,
+      "depth": 2, "owner_uid": 1000, "owner_name": "alice",
+      "group_gid": 1000, "group_name": "alice",
+      "mode": "drwxr-xr-x", "mtime": "2026-05-25T03:05:56Z",
+      "newest_mtime": "2026-05-25T03:05:56Z",
+      "oldest_mtime": "2023-08-12T11:21:00Z",
+      "newest_atime": "2026-05-25T03:05:56Z"
+    }
+  ],
+  "leaf_directories": [
+    {
+      "path": "/home/alice/projects/api",
+      "allocated_bytes": 2054111232, "own_allocated_bytes": 20480,
+      "largest_child_path": "/home/alice/projects/api/data",
+      "largest_child_bytes": 1037402112,
+      "owner_name": "alice", "mode": "drwxr-xr-x",
+      "mtime": "2026-05-25T03:05:56Z", "depth": 3,
+      "logical_bytes": 2050000000, "file_count": 6028, "dir_count": 412,
+      "own_logical_bytes": 20480, "own_file_count": 2,
+      "owner_uid": 1000, "group_gid": 1000, "group_name": "alice"
+    }
+  ],
+  "top_files": [
+    {
+      "path": "/home/alice/.local/share/claude/versions/2.1.150",
+      "logical_bytes": 238524112, "allocated_bytes": 238530560,
+      "owner_uid": 1000, "owner_name": "alice",
+      "group_gid": 1000, "group_name": "alice",
+      "mode": "-rwxr-xr-x",
+      "mtime": "2026-05-24T06:52:00Z",
+      "atime": "2026-05-25T02:32:58Z",
+      "ctime": "2026-05-24T06:52:00Z",
+      "age_days": 1, "unused_days": 0,
+      "hardlink_count": 1
+    }
+  ],
+  "stale_files": [
+    {
+      "path": "/home/alice/backup/jan26/big-export.jsonl",
+      "logical_bytes": 137000000, "allocated_bytes": 137000000,
+      "owner_uid": 1000, "owner_name": "alice",
+      "group_gid": 1000, "group_name": "alice",
+      "mode": "-rw-r--r--",
+      "mtime": "2026-01-15T10:00:00Z",
+      "atime": "2026-01-15T10:00:00Z",
+      "ctime": "2026-01-15T10:00:00Z",
+      "age_days": 130, "unused_days": 130, "ext": ".jsonl"
+    }
+  ],
+  "categories": {
+    "backups": [
+      { "path": "/home/alice/backup", "allocated_bytes": 1296867328,
+        "logical_bytes": 1296000000, "file_count": 10144, "dir_count": 412,
+        "own_logical_bytes": 110592, "own_allocated_bytes": 110592, "own_file_count": 3,
+        "depth": 2, "owner_uid": 1000, "owner_name": "alice",
+        "group_gid": 1000, "group_name": "alice", "mode": "drwxr-xr-x",
+        "mtime": "2026-04-26T00:00:00Z", "categories": ["backups"] }
+    ],
+    "cache_npm": [
+      { "path": "/home/alice/.npm", "allocated_bytes": 685170688,
+        "logical_bytes": 685000000, "file_count": 12000, "dir_count": 1500,
+        "own_logical_bytes": 0, "own_allocated_bytes": 0, "own_file_count": 0,
+        "depth": 2, "owner_uid": 1000, "owner_name": "alice",
+        "group_gid": 1000, "group_name": "alice", "mode": "drwxr-xr-x",
+        "mtime": "2026-05-09T12:20:07Z", "categories": ["cache_npm"] }
+    ],
+    "cache_go_build": [
+      { "path": "/home/alice/.cache/go-build", "allocated_bytes": 633327616,
+        "logical_bytes": 633000000, "file_count": 8000, "dir_count": 256,
+        "own_logical_bytes": 8192, "own_allocated_bytes": 8192, "own_file_count": 1,
+        "depth": 3, "owner_uid": 1000, "owner_name": "alice",
+        "group_gid": 1000, "group_name": "alice", "mode": "drwxr-xr-x",
+        "mtime": "2026-05-25T03:05:56Z", "categories": ["cache_go_build"] }
+    ]
+  },
+  "owners": [
+    { "uid": 1000, "name": "alice", "logical_bytes": 7340536793, "file_count": 75944 },
+    { "uid": 0,    "name": "root",  "logical_bytes": 7282000000, "file_count": 119271 }
+  ],
+  "extensions": [
+    { "ext": ".so",   "logical_bytes": 1200000000, "file_count":  5400 },
+    { "ext": ".log",  "logical_bytes":  980000000, "file_count":   315 },
+    { "ext": ".gz",   "logical_bytes":  410000000, "file_count":  2100 }
+  ],
+  "system": {
+    "kernel_release": "6.17.0-1013-aws",
+    "kernel_modules_bytes": 80802260,
+    "journal_disk_usage_bytes": 1149239296,
+    "apt_archives_bytes": 0,
+    "apt_lists_bytes": 255038303,
+    "snap_mounts_bytes": 316174336,
+    "coredumps_bytes": 0,
+    "crash_reports_bytes": 0,
+    "swap_files": [
+      { "path": "/swapfile", "type": "file",
+        "size_kb": 2097148, "used_kb": 1297332, "priority": -2 }
+    ],
+    "boot_kernels": [
+      { "path": "/boot/vmlinuz-6.17.0-1013-aws", "version": "6.17.0-1013-aws",
+        "size_bytes": 16574536, "mtime": "2026-04-24T14:25:35Z", "in_use": true },
+      { "path": "/boot/vmlinuz-6.17.0-1012-aws", "version": "6.17.0-1012-aws",
+        "size_bytes": 16574536, "mtime": "2026-04-06T14:13:01Z", "in_use": false }
+    ],
+    "snap_packages": [
+      { "name": "core22", "version": "20260225", "revision": "2411",
+        "tracking": "latest/stable", "publisher": "canonical**" }
+    ],
+    "unscanned_mounts": [
+      { "mountpoint": "/boot", "device": "/dev/xvda16", "fstype": "ext4",
+        "total_bytes": 923156480, "free_bytes": 688734208,
+        "used_bytes": 234422272, "used_pct": 25.4,
+        "inodes_total": 58496, "inodes_free": 57891, "read_only": false }
+    ],
+    "block_devices": [
+      { "major": 202, "minor": 0,  "name": "xvda",  "size_kb": 20971520 },
+      { "major": 202, "minor": 1,  "name": "xvda1", "size_kb": 19921903 }
+    ]
+  },
+  "docker": {
+    "available": true,
+    "images":        { "total": 8, "active": 4, "size_bytes": 990799462, "reclaimable_bytes": 383673958 },
+    "containers":    { "total": 5, "active": 5, "size_bytes": 0,         "reclaimable_bytes": 0 },
+    "local_volumes": { "total": 4, "active": 2, "size_bytes": 474166067, "reclaimable_bytes": 98078 },
+    "build_cache":   { "total": 48,"active": 0, "size_bytes": 0,         "reclaimable_bytes": 0 },
+    "total_size_bytes": 1464965529,
+    "total_reclaimable_bytes": 383772036
+  },
+  "world_writable": [],
+  "setuid_setgid": [],
+  "broken_symlinks": [],
+  "large_sparse_files": [],
+  "oldest_files": [],
+  "recently_modified": [],
+  "errors": []
+}
+```
+
+> Reports in this repo's `.gitignore` are stripped of real paths; this
+> sample is the canonical reference for the JSON shape consumers should
+> expect.
 
 ### Per-entry fields
 

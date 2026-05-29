@@ -180,20 +180,34 @@ steps:
   - id: P2.5
     name: scan-docker
     input: report.docker
-    if: docker.available AND docker.total_reclaimable_bytes > 100MB
+    if: docker.available
     extract:
-      - emit Finding(kind=docker_images,
-                     bytes=images.reclaimable_bytes,
-                     action=prune-cmd,
-                     rationale="dangling/unused images")
-      - if build_cache.size_bytes > 0:
+      # Prefer the deep detail + pre-computed hints over the summary buckets.
+      - if dangling_images > 0:
+            emit Finding(kind=docker_images_dangling,
+                         bytes=sum(image_detail[dangling].unique_bytes),
+                         action=prune-cmd, risk=safe,
+                         rationale="untagged <none> layers; docker image prune")
+      - if unused_images > 0:
+            emit Finding(kind=docker_images_unused,
+                         bytes=unused_image_bytes,     # ranked by unique_bytes
+                         paths=image_detail[containers==0].(repository:tag),
+                         action=prune-cmd, risk=low,
+                         rationale="tagged but no container; docker image prune -a")
+      - if stopped_container_bytes > 0:
+            emit Finding(kind=docker_containers_stopped,
+                         bytes=stopped_container_bytes,
+                         paths=container_detail[state!=running].names,
+                         action=prune-cmd, risk=low)
+      - if idle_build_cache_bytes > 0:
             emit Finding(kind=docker_build_cache,
-                         bytes=build_cache.size_bytes,
-                         action=prune-cmd)
-      - if local_volumes.reclaimable_bytes > 0:
-            emit Finding(kind=docker_volumes,
-                         risk=high,        # data loss potential
-                         action=manual)
+                         bytes=idle_build_cache_bytes,
+                         action=prune-cmd, risk=safe)
+      - for each volume_detail where links == 0:
+            emit Finding(kind=docker_volume_unused,
+                         bytes=volume.size_bytes, paths=[volume.name],
+                         risk=high,        # may hold application data
+                         action=manual)    # one finding per volume, never bundled
     output: { docker_findings: [Finding] }
 
   - id: P2.6
@@ -223,9 +237,11 @@ steps:
 | `journal` | low | older logs are dropped; current logs retained |
 | `kernels` (not-in-use) | low | re-installable from package manager |
 | `coredumps`, `crash_reports` | low | diagnostic data, rarely re-read |
-| `docker_images` (reclaimable) | safe | docker re-pulls; only dangling images |
-| `docker_build_cache` | safe | re-built on next build |
-| `docker_volumes` | **high** | application data; never auto-delete |
+| `docker_images_dangling` | safe | untagged layers; docker re-pulls if needed |
+| `docker_images_unused` | low | tagged but no container; re-pullable |
+| `docker_containers_stopped` | low | writable layer of an exited container |
+| `docker_build_cache` (idle) | safe | re-built on next build |
+| `docker_volume_unused` | **high** | may hold application data; never auto-delete |
 | `backups` | **high** | by definition irreplaceable |
 | `vcs_git` | medium | `git gc` is safer than deletion |
 | `stale_file` (no atime in >180d) | medium | might still be referenced |
@@ -247,9 +263,11 @@ steps:
 | `apt_lists` | `sudo apt-get clean && sudo apt-get update --no-download` |
 | `kernels` | `sudo apt-get autoremove --purge` |
 | `coredumps` | `sudo rm -rf /var/lib/systemd/coredump/*` |
-| `docker_images` | `docker image prune -a` |
+| `docker_images_dangling` | `docker image prune` |
+| `docker_images_unused` | `docker image prune -a` |
+| `docker_containers_stopped` | `docker container prune` |
 | `docker_build_cache` | `docker builder prune -f` |
-| `docker_volumes` | manual review only |
+| `docker_volume_unused` | manual review only (per volume, by name) |
 | `vcs_git` | `git -C {path} gc --aggressive --prune=now` |
 
 **Exit criterion**: `all_findings` is a typed list, each with id/kind/bytes/risk.

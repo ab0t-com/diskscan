@@ -20,11 +20,15 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
@@ -315,6 +319,24 @@ type DockerInfo struct {
 	BuildCache            DockerDF      `json:"build_cache"`
 	TotalSizeBytes        uint64        `json:"total_size_bytes"`
 	TotalReclaimableBytes uint64        `json:"total_reclaimable_bytes"`
+
+	// Deep detail from `docker system df -v`, sorted largest-first. Empty if the
+	// verbose probe failed (the summary buckets above still populate).
+	ImageDetail      []DockerImage           `json:"image_detail,omitempty"`
+	ContainerDetail  []DockerContainer       `json:"container_detail,omitempty"`
+	VolumeDetail     []DockerVolume          `json:"volume_detail,omitempty"`
+	BuildCacheDetail []DockerBuildCacheEntry `json:"build_cache_detail,omitempty"`
+
+	// Pre-computed safe-prune hints so an agent doesn't have to re-derive them.
+	// Each *Bytes is the disk that prune of that class would reclaim.
+	DanglingImages       int    `json:"dangling_images"`        // untagged; `docker image prune`
+	UnusedImages         int    `json:"unused_images"`          // tagged but no container; `docker image prune -a`
+	UnusedImageBytes     uint64 `json:"unused_image_bytes"`     // unique bytes of dangling+unused images
+	StoppedContainers    int    `json:"stopped_containers"`     // `docker container prune`
+	StoppedContainerBytes uint64 `json:"stopped_container_bytes"` // writable layers of non-running containers
+	UnusedVolumes        int    `json:"unused_volumes"`         // Links==0; `docker volume prune` (REVIEW: may hold data)
+	UnusedVolumeBytes    uint64 `json:"unused_volume_bytes"`
+	IdleBuildCacheBytes  uint64 `json:"idle_build_cache_bytes"` // not-in-use cache; `docker builder prune`
 }
 
 type DockerDF struct {
@@ -322,6 +344,52 @@ type DockerDF struct {
 	Active           int    `json:"active"`
 	SizeBytes        uint64 `json:"size_bytes"`
 	ReclaimableBytes uint64 `json:"reclaimable_bytes"`
+}
+
+// Deep per-object Docker detail, parsed from `docker system df -v`. The summary
+// DockerDF buckets above answer "how much is reclaimable"; these answer "which
+// objects, and is each safe to remove". Byte fields are parsed from Docker's
+// human-readable sizes (approximate, same base-1024 convention as the summary).
+type DockerImage struct {
+	ID           string `json:"id"`
+	Repository   string `json:"repository"`
+	Tag          string `json:"tag"`
+	CreatedSince string `json:"created_since,omitempty"`
+	SizeBytes    uint64 `json:"size_bytes"`
+	SharedBytes  uint64 `json:"shared_bytes"`  // layers shared with other images
+	UniqueBytes  uint64 `json:"unique_bytes"`  // freed if THIS image is removed
+	Containers   int    `json:"containers"`    // containers using it; 0 = unused
+	Dangling     bool   `json:"dangling"`      // untagged <none> layer
+}
+
+type DockerContainer struct {
+	ID           string `json:"id"`
+	Names        string `json:"names"`
+	Image        string `json:"image"`
+	State        string `json:"state"`            // running | exited | created | paused | dead
+	Status       string `json:"status,omitempty"`
+	RWBytes      uint64 `json:"rw_bytes"`         // writable layer; freed on `docker rm`
+	VirtualBytes uint64 `json:"virtual_bytes"`    // rw layer + image
+	LocalVolumes int    `json:"local_volumes"`
+	CreatedSince string `json:"created_since,omitempty"`
+}
+
+type DockerVolume struct {
+	Name       string `json:"name"`
+	Driver     string `json:"driver,omitempty"`
+	Mountpoint string `json:"mountpoint,omitempty"`
+	Links      int    `json:"links"`      // containers referencing it; 0 = unused
+	SizeBytes  uint64 `json:"size_bytes"`
+}
+
+type DockerBuildCacheEntry struct {
+	ID            string `json:"id"`
+	CacheType     string `json:"cache_type,omitempty"`
+	SizeBytes     uint64 `json:"size_bytes"`
+	InUse         bool   `json:"in_use"`
+	Shared        bool   `json:"shared"`
+	UsageCount    int    `json:"usage_count"`
+	LastUsedSince string `json:"last_used_since,omitempty"`
 }
 
 // -----------------------------------------------------------------------------
@@ -1108,7 +1176,127 @@ func probeDocker(p *probeCtx) *DockerInfo {
 		info.TotalSizeBytes += size
 		info.TotalReclaimableBytes += reclaim
 	}
+
+	// Deep pass: `docker system df -v` lists every image/container/volume/
+	// build-cache entry with per-object sizes. Best-effort — the summary above
+	// stands alone if this fails (older daemon, truncation, etc.).
+	if vout, verr := runCmd("docker", []string{"system", "df", "-v", "--format", "{{json .}}"}, p.timeout); verr == nil {
+		populateDockerDetail(info, vout)
+	} else {
+		p.note("probe.docker.verbose", "docker system df -v", verr)
+	}
 	return info
+}
+
+// populateDockerDetail parses the single JSON object emitted by
+// `docker system df -v --format '{{json .}}'` into typed per-object detail and
+// derives the safe-prune hint counts. Docker emits every field as a string
+// (including counts and bools), so the raw struct is all-string and we convert.
+func populateDockerDetail(info *DockerInfo, raw []byte) {
+	var v struct {
+		Images []struct {
+			ID, Repository, Tag, CreatedSince, Size, SharedSize, UniqueSize, Containers string
+		}
+		Containers []struct {
+			ID, Names, Image, State, Status, Size, LocalVolumes, RunningFor string
+		}
+		Volumes []struct {
+			Name, Driver, Mountpoint, Size, Links string
+		}
+		BuildCache []struct {
+			ID, CacheType, Size, InUse, Shared, UsageCount, LastUsedSince string
+		}
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return
+	}
+
+	for _, im := range v.Images {
+		dangling := im.Repository == "<none>" || im.Tag == "<none>" || im.Repository == ""
+		used := atoiSafe(im.Containers)
+		img := DockerImage{
+			ID: shortID(im.ID), Repository: im.Repository, Tag: im.Tag,
+			CreatedSince: im.CreatedSince,
+			SizeBytes:    parseDockerSize(im.Size),
+			SharedBytes:  parseDockerSize(im.SharedSize),
+			UniqueBytes:  parseDockerSize(im.UniqueSize),
+			Containers:   used, Dangling: dangling,
+		}
+		info.ImageDetail = append(info.ImageDetail, img)
+		if dangling {
+			info.DanglingImages++
+			info.UnusedImageBytes += img.UniqueBytes
+		} else if used == 0 {
+			info.UnusedImages++
+			info.UnusedImageBytes += img.UniqueBytes
+		}
+	}
+	for _, c := range v.Containers {
+		rw, virt := parseContainerSize(c.Size)
+		ct := DockerContainer{
+			ID: shortID(c.ID), Names: c.Names, Image: c.Image,
+			State: c.State, Status: c.Status, RWBytes: rw, VirtualBytes: virt,
+			LocalVolumes: atoiSafe(c.LocalVolumes), CreatedSince: c.RunningFor,
+		}
+		info.ContainerDetail = append(info.ContainerDetail, ct)
+		if c.State != "running" {
+			info.StoppedContainers++
+			info.StoppedContainerBytes += rw
+		}
+	}
+	for _, vol := range v.Volumes {
+		links := atoiSafe(vol.Links)
+		dv := DockerVolume{
+			Name: vol.Name, Driver: vol.Driver, Mountpoint: vol.Mountpoint,
+			Links: links, SizeBytes: parseDockerSize(vol.Size),
+		}
+		info.VolumeDetail = append(info.VolumeDetail, dv)
+		if links == 0 {
+			info.UnusedVolumes++
+			info.UnusedVolumeBytes += dv.SizeBytes
+		}
+	}
+	for _, bc := range v.BuildCache {
+		inUse := strings.EqualFold(strings.TrimSpace(bc.InUse), "true")
+		e := DockerBuildCacheEntry{
+			ID: bc.ID, CacheType: bc.CacheType, SizeBytes: parseDockerSize(bc.Size),
+			InUse: inUse, Shared: strings.EqualFold(strings.TrimSpace(bc.Shared), "true"),
+			UsageCount: atoiSafe(bc.UsageCount), LastUsedSince: bc.LastUsedSince,
+		}
+		info.BuildCacheDetail = append(info.BuildCacheDetail, e)
+		if !inUse {
+			info.IdleBuildCacheBytes += e.SizeBytes
+		}
+	}
+
+	// Largest-first so an agent reading the top of each list sees the wins.
+	sort.Slice(info.ImageDetail, func(i, j int) bool { return info.ImageDetail[i].SizeBytes > info.ImageDetail[j].SizeBytes })
+	sort.Slice(info.ContainerDetail, func(i, j int) bool { return info.ContainerDetail[i].RWBytes > info.ContainerDetail[j].RWBytes })
+	sort.Slice(info.VolumeDetail, func(i, j int) bool { return info.VolumeDetail[i].SizeBytes > info.VolumeDetail[j].SizeBytes })
+	sort.Slice(info.BuildCacheDetail, func(i, j int) bool { return info.BuildCacheDetail[i].SizeBytes > info.BuildCacheDetail[j].SizeBytes })
+}
+
+func atoiSafe(s string) int { n, _ := strconv.Atoi(strings.TrimSpace(s)); return n }
+
+// shortID trims a "sha256:" prefix and long hex digest to the 12-char form
+// Docker shows in `docker images`, so report paths stay readable.
+func shortID(id string) string {
+	id = strings.TrimPrefix(id, "sha256:")
+	if len(id) > 12 {
+		id = id[:12]
+	}
+	return id
+}
+
+// parseContainerSize splits Docker's container Size string "0B (virtual 306MB)"
+// into the writable-layer (rw) and virtual byte counts.
+func parseContainerSize(s string) (rw, virtual uint64) {
+	rw = parseDockerSize(s) // leading token is the writable layer
+	if i := strings.Index(s, "virtual "); i >= 0 {
+		rest := strings.TrimRight(strings.TrimSpace(s[i+len("virtual "):]), ")")
+		virtual = parseDockerSize(rest)
+	}
+	return rw, virtual
 }
 
 // parseDockerSize parses values like "944.9MB", "0B", "365.9MB (38%)" into
@@ -1600,7 +1788,7 @@ func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
 func main() {
 	var (
 		roots         stringList
-		out           = flag.String("out", "", "output file (default: stdout)")
+		out           = flag.String("out", "", "output file path; '-' forces stdout (default: timestamped file on a terminal, stdout when piped)")
 		topN          = flag.Int("top", 50, "top-N entries per ranked list")
 		staleDays     = flag.Int("stale-days", 180, "files unused this many days are stale")
 		recentDays    = flag.Int("recent-days", 7, "files modified within this many days are 'recent'")
@@ -1617,6 +1805,22 @@ func main() {
 	)
 	flag.Var(&roots, "root", "root path to scan; may be repeated (default: /)")
 
+	// Single-char shorthands for the most-used flags. Go's flag package accepts
+	// both -flag and --flag spellings already, but it has no built-in short/long
+	// pairing, so we register the common shortcuts explicitly. Each writes to
+	// the same variable as its long form, so -o and -out are interchangeable.
+	flag.Var(&roots, "r", "shorthand for -root")
+	flag.StringVar(out, "o", "", "shorthand for -out")
+	flag.IntVar(topN, "t", 50, "shorthand for -top")
+	flag.IntVar(workers, "w", runtime.NumCPU()*4, "shorthand for -workers")
+	flag.BoolVar(crossDevice, "c", false, "shorthand for -cross-device")
+	flag.BoolVar(quiet, "q", false, "shorthand for -quiet")
+
+	// Self-service skill install: fetch the packaged skill and drop it into the
+	// Claude Code skills directory, then exit. Declared outside the aligned var
+	// block above so adding it doesn't reflow that block.
+	doInstallSkill := flag.Bool("install-skill", false, "install the diskscan Claude Code skill into ~/.claude/skills, then exit")
+
 	// Custom usage block: stdlib's default just lists flags, which makes the
 	// tool feel undocumented. This one explains what it does, what it
 	// covers, and how to interpret the output. Both -h/-help/--help map to
@@ -1631,6 +1835,8 @@ never opens or modifies them.
 
 USAGE
   diskscan [flags] [-root PATH ...]
+  Flags accept either -flag or --flag. Common flags have single-char
+  shortcuts: -r=-root  -o=-out  -t=-top  -w=-workers  -c=-cross-device  -q=-quiet.
 
 COVERAGE NOTES (important — read before trusting numbers)
   * Hidden directories (.cache, .git, .npm, .local, ...) ARE walked.
@@ -1665,8 +1871,13 @@ EXAMPLES
   # Skip external commands (docker/snap) — fully self-contained
   ./diskscan -root / -no-external -out offline.json
 
+  # Install the diskscan Claude Code skill (binary + prompt + workflow)
+  ./diskscan --install-skill
+
 OUTPUT
-  JSON to stdout, or to -out PATH. Top-level fields documented in README.md.
+  Writes a timestamped diskscan-report-<ts>.json when run in a terminal,
+  or streams JSON to stdout when piped/redirected. Override with -out PATH;
+  use -out - to force stdout. Top-level fields documented in README.md.
   Start agents at coverage → volumes → leaf_directories → categories →
   system → docker. See diskscan-prompt.md for an agent prompt block, and
   AGENT_WORKFLOW.md for the full typed playbook.
@@ -1675,7 +1886,36 @@ FLAGS`)
 		flag.PrintDefaults()
 	}
 
+	// A bare `diskscan` (no flags) or an explicit `diskscan help` should print
+	// usage rather than silently launching a multi-minute scan of / — the
+	// latter is surprising and, on a terminal, would flood it with JSON.
+	if len(os.Args) == 1 {
+		flag.Usage()
+		os.Exit(0)
+	}
+
 	flag.Parse()
+
+	// `flag` treats non-dash words as positional args and otherwise ignores
+	// them, so `diskscan help` used to fall through and start a scan. Catch a
+	// leading `help` as a usage request, and reject any other stray argument
+	// (diskscan takes only flags) instead of quietly proceeding.
+	if extra := flag.Args(); len(extra) > 0 {
+		if extra[0] == "help" {
+			flag.Usage()
+			os.Exit(0)
+		}
+		fmt.Fprintf(os.Stderr, "unexpected argument %q — diskscan takes only flags (try -h)\n", extra[0])
+		os.Exit(2)
+	}
+
+	if *doInstallSkill {
+		if err := installSkill(); err != nil {
+			fmt.Fprintf(os.Stderr, "install-skill: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 
 	if len(roots) == 0 {
 		roots = stringList{"/"}
@@ -1711,14 +1951,29 @@ FLAGS`)
 
 	report := s.buildReport(start)
 
+	// Resolve where the report goes. Best practice: don't dump a large JSON
+	// blob into an interactive terminal. With no -out and stdout being a TTY,
+	// write a timestamped file and tell the user where. When stdout is piped
+	// or redirected, honor it so `diskscan ... | jq` still works. `-out -`
+	// forces stdout explicitly.
+	outPath := *out
+	switch {
+	case outPath == "-":
+		outPath = ""
+	case outPath == "":
+		if fi, _ := os.Stdout.Stat(); fi != nil && fi.Mode()&os.ModeCharDevice != 0 {
+			outPath = "diskscan-report-" + start.Format("20060102-150405") + ".json"
+		}
+	}
+
 	var encoder *json.Encoder
 	var f *os.File
-	if *out == "" {
+	if outPath == "" {
 		encoder = json.NewEncoder(os.Stdout)
 	} else {
-		f, err = os.Create(*out)
+		f, err = os.Create(outPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "open %s: %v\n", *out, err)
+			fmt.Fprintf(os.Stderr, "open %s: %v\n", outPath, err)
 			os.Exit(1)
 		}
 		defer f.Close()
@@ -1737,7 +1992,101 @@ FLAGS`)
 			report.DurationMS, report.Totals.DirCount, report.Totals.FileCount,
 			humanBytes(report.Totals.LogicalBytes), humanBytes(report.Totals.AllocatedBytes),
 			len(report.Errors))
+		if outPath != "" {
+			fmt.Fprintf(os.Stderr, "report written to %s\n", outPath)
+		}
 	}
+}
+
+// installSkill downloads the packaged diskscan Claude Code skill and unpacks it
+// into the skills directory (~/.claude/skills by default), so `diskscan
+// --install-skill` makes the skill available with no other tooling. Pure
+// stdlib (net/http + archive/zip). Honors DISKSCAN_REPO / DISKSCAN_REF and
+// CLAUDE_SKILLS_DIR for overrides.
+func installSkill() error {
+	repo := envOr("DISKSCAN_REPO", "ab0t-com/diskscan")
+	ref := envOr("DISKSCAN_REF", "main")
+	url := fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/dist/diskscan-skill.zip", repo, ref)
+
+	dest := os.Getenv("CLAUDE_SKILLS_DIR")
+	if dest == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("cannot locate home directory: %w", err)
+		}
+		dest = filepath.Join(home, ".claude", "skills")
+	}
+
+	fmt.Fprintf(os.Stderr, "downloading %s\n", url)
+	resp, err := http.Get(url)
+	if err != nil {
+		return fmt.Errorf("download failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download failed: HTTP %d (is dist/diskscan-skill.zip committed on %q?)", resp.StatusCode, ref)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("reading download: %w", err)
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return fmt.Errorf("not a valid zip: %w", err)
+	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return err
+	}
+	root := filepath.Clean(dest)
+	for _, f := range zr.File {
+		target := filepath.Join(dest, f.Name)
+		// zip-slip guard: every entry must stay within dest.
+		if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
+			return fmt.Errorf("unsafe path in archive: %s", f.Name)
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		mode := f.Mode()
+		if mode == 0 {
+			mode = 0o644
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+		if err != nil {
+			rc.Close()
+			return err
+		}
+		_, err = io.Copy(out, rc)
+		rc.Close()
+		out.Close()
+		if err != nil {
+			return err
+		}
+	}
+	// The scanner binary must stay executable even if the zip lost the bit.
+	_ = os.Chmod(filepath.Join(dest, "diskscan", "assets", "diskscan"), 0o755)
+
+	fmt.Fprintf(os.Stderr, "installed skill -> %s\n", filepath.Join(dest, "diskscan"))
+	fmt.Fprintln(os.Stderr, "Open a new Claude Code session and ask it to scan your disk.")
+	return nil
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }
 
 func parseSize(s string) (uint64, error) {

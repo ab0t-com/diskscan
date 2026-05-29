@@ -54,10 +54,20 @@ that a human can review and approve before any deletion happens.
    - `coredumps_bytes > 0` → propose deletion under `/var/lib/systemd/coredump`
    - `snap_packages` with very small sizes are usually fine; the bytes
      live in `snap_mounts_bytes`
-3. **`docker`** (if present) — `total_reclaimable_bytes` is the easy win.
-   `images.reclaimable_bytes` is safe (`docker image prune -a`).
-   `build_cache.size_bytes` is safe (`docker builder prune -f`). Volumes
-   are **never** safe — present `local_volumes` only as a manual review.
+3. **`docker`** (if present) — deep analysis, not just the summary. Start with
+   the pre-computed hints: `dangling_images`, `unused_images` /
+   `unused_image_bytes`, `stopped_container_bytes`, `unused_volume_bytes`,
+   `idle_build_cache_bytes`. Then drill into the detail arrays:
+   - `image_detail`: target entries with `dangling:true` or `containers:0`.
+     Rank by **`unique_bytes`** (bytes actually freed), not `size_bytes`
+     (shared layers won't be reclaimed). Safe: `docker image prune` (dangling)
+     / `docker image prune -a` (unused).
+   - `container_detail`: non-`running` entries — `rw_bytes` is what `docker
+     container prune` reclaims.
+   - `build_cache_detail`: `in_use:false` entries → `docker builder prune -f`.
+   - `volume_detail`: `links:0` means unused, but a stopped service's data
+     volume also shows `links:0`. Volumes are **never** auto-safe — present
+     each unused volume individually by `name` for manual review.
 4. **`leaf_directories`** — the narrowest dir explaining each chunk of
    usage. Start here, NOT at `top_directories` (which contains nested
    parents). For each top entry, cross-reference its `categories` field.

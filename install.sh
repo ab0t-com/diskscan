@@ -190,14 +190,29 @@ else
 fi
 
 # ---------- PATH hint ----------
+INVOKE="$BIN_NAME"
 case ":$PATH:" in
   *":$BIN_DIR:"*) : ;;
-  *) cat >&2 <<EOF
+  *) INVOKE="$DEST"   # not on PATH yet; use the full path in the hints below
+     cat >&2 <<EOF
 
 $BIN_DIR is not currently in your \$PATH. Add it with:
   echo 'export PATH="$BIN_DIR:\$PATH"' >> ~/.bashrc && exec bash
-or invoke directly:
-  $DEST --help
+or invoke directly with the full path shown below.
 EOF
    ;;
 esac
+
+# ---------- Next steps ----------
+cat >&2 <<EOF
+
+Next steps:
+  $INVOKE -root "\$HOME" -out report.json    # scan your home directory
+  $INVOKE -h                                 # full usage
+
+For a complete system scan, run as root. Note that 'sudo' resets \$PATH, so
+'sudo $BIN_NAME' may report "command not found" — pass the full path instead:
+  sudo $DEST -root / -out report.json
+
+Then hand report.json to an agent: "what's eating disk; what's safe to remove?"
+EOF

@@ -77,10 +77,14 @@ For full usage info: `./diskscan --help` (or `-h` / `-help`).
 
 ### Flags
 
+Every flag accepts both `-flag` and `--flag` spelling. The common ones have
+single-char shortcuts: `-r`=`-root`, `-o`=`-out`, `-t`=`-top`, `-w`=`-workers`,
+`-c`=`-cross-device`, `-q`=`-quiet`.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `-root` | `/` | Scan root. Repeatable. |
-| `-out` | stdout | JSON output path. |
+| `-out` | auto | JSON output path. Defaults to a timestamped `diskscan-report-<ts>.json` when run in a terminal, or stdout when piped/redirected. Use `-out -` to force stdout. |
 | `-top` | `50` | Length of each ranked list. |
 | `-stale-days` | `180` | Files unused this long count as stale (by atime). |
 | `-recent-days` | `7` | Recently-modified window for the "recent big files" list. |
@@ -156,7 +160,7 @@ Top-level fields the agent should care about, in rough order of usefulness for
 | `counters` | Walked dirs, skipped dirs, permission errors, other errors. |
 | `hardlink_savings_bytes` | Bytes the scanner would have double-counted if each hardlinked path were tallied. Tells the agent "deleting one of N hardlinks won't reclaim its size until the last link is removed." |
 | `system` | Non-walk system signals: kernel release, swap files, installed kernels in `/boot`, kernel modules size, systemd journal disk usage, APT cache/lists size, snap package list + snap mount bytes, unscanned mounts (mountpoints we skipped), block devices from `/proc/partitions`, coredump/crash report sizes. |
-| `docker` | Output of `docker system df` parsed into structured form (images / containers / volumes / build cache, with total + reclaimable bytes). Absent if `docker` is not in PATH or the daemon is unreachable. Suppress with `-no-external`. |
+| `docker` | Deep Docker disk analysis. Summary buckets from `docker system df` (images / containers / volumes / build cache, total + reclaimable) **plus** per-object detail from `docker system df -v`: every image (with unique vs shared bytes and whether any container uses it), container (writable-layer size, state), volume (refcount via `links`, size), and build-cache entry (in-use, size). Also pre-computed safe-prune hints (`dangling_images`, `unused_images`, `unused_volume_bytes`, `idle_build_cache_bytes`, …). Absent if `docker` is not in PATH or the daemon is unreachable. Suppress with `-no-external`. |
 
 ### Typed schema
 
@@ -268,7 +272,51 @@ type Report = {
     build_cache:             DockerDF
     total_size_bytes:        number
     total_reclaimable_bytes: number
+
+    // Deep per-object detail from `docker system df -v`, each sorted
+    // largest-first. Absent if the verbose probe failed.
+    image_detail?:       DockerImage[]
+    container_detail?:   DockerContainer[]
+    volume_detail?:      DockerVolume[]
+    build_cache_detail?: DockerBuildCacheEntry[]
+
+    // Pre-computed safe-prune hints (so an agent need not re-derive them).
+    // Each *_bytes is the disk a prune of that class would reclaim.
+    dangling_images:         number   // untagged → `docker image prune`
+    unused_images:           number   // tagged but no container → `docker image prune -a`
+    unused_image_bytes:      number   // unique bytes of dangling+unused images
+    stopped_containers:      number   // → `docker container prune`
+    stopped_container_bytes: number   // writable layers of non-running containers
+    unused_volumes:          number   // links==0 → `docker volume prune` (REVIEW: may hold data)
+    unused_volume_bytes:     number
+    idle_build_cache_bytes:  number   // not-in-use cache → `docker builder prune`
   }
+}
+
+type DockerImage = {
+  id: string; repository: string; tag: string; created_since?: string
+  size_bytes: number; shared_bytes: number
+  unique_bytes: number    // bytes freed if THIS image is removed
+  containers: number      // containers using it; 0 = unused
+  dangling: boolean       // untagged <none> layer
+}
+
+type DockerContainer = {
+  id: string; names: string; image: string
+  state: string; status?: string         // running | exited | created | paused | dead
+  rw_bytes: number        // writable layer; freed on `docker rm`
+  virtual_bytes: number; local_volumes: number; created_since?: string
+}
+
+type DockerVolume = {
+  name: string; driver?: string; mountpoint?: string
+  links: number           // containers referencing it; 0 = unused
+  size_bytes: number
+}
+
+type DockerBuildCacheEntry = {
+  id: string; cache_type?: string; size_bytes: number
+  in_use: boolean; shared: boolean; usage_count: number; last_used_since?: string
 }
 
 type Volume = {
@@ -617,3 +665,37 @@ The intended development workflow:
    data — that's a missing field in the schema.
 4. Add the field. Re-run. Repeat until the agent can complete the task with
    no extra `ls`/`du`/`stat` calls.
+
+## Install as a Claude Code skill
+
+diskscan ships as a Claude Code **skill** — the scanner binary, installer,
+analysis prompt, and the full agent workflow bundled together so an agent can
+drive the whole scan→recommend→cleanup loop. The packaged skill lives at
+`dist/diskscan-skill.zip` (rebuilt by `./rebuild.sh`).
+
+**One-liner (recommended):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ab0t-com/diskscan/main/install-skill.sh | bash
+```
+
+This downloads the skill zip and unpacks it to `~/.claude/skills/diskscan/`.
+Start a new Claude Code session and ask it to scan your disk.
+
+**Manual (same effect, nothing hidden):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ab0t-com/diskscan/main/dist/diskscan-skill.zip -o /tmp/diskscan-skill.zip
+mkdir -p ~/.claude/skills
+unzip -o /tmp/diskscan-skill.zip -d ~/.claude/skills   # -> ~/.claude/skills/diskscan/
+```
+
+A Claude Code skill is just a directory containing `SKILL.md` under
+`~/.claude/skills/` (personal) or `.claude/skills/` (per-project). The zip
+unpacks to exactly that layout; the bundled scanner stays executable. Use
+`DEST=./.claude/skills bash install-skill.sh` to install it project-locally
+instead, or `DISKSCAN_REF=<tag>` to pin a release.
+
+> Both URLs read from `raw.githubusercontent.com`, so they work once
+> `dist/diskscan-skill.zip` (and `install-skill.sh`) are committed and pushed to
+> the `main` branch.

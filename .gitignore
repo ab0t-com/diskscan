@@ -23,3 +23,6 @@
 
 # Local Claude Code state if this dir is opened as a project
 /.claude/
+
+# Local-only search-engine exploration; kept on disk, never pushed to remote
+/search/
